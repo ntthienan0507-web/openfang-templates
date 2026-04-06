@@ -1,0 +1,32 @@
+server:
+  port: "8080"
+  service_name: "{{SERVICE}}"
+  internal_api_key: "dev-internal-key"
+
+database:
+  mongodb:
+    uri: "mongodb://localhost:27017"
+    database: "{{SLUG}}"
+  redis:
+    address: "localhost:6379"
+    password: ""
+
+eventbus:
+  brokers:
+    - "infrastructure-address:9092"
+  client_id: "{{SLUG}}-local"
+  consumer_group: "{{SLUG}}-group"
+
+grpc: {}
+
+logging:
+  level: "debug"
+  format: "console"
+
+tracing:
+  enabled: false
+  service_name: "{{SERVICE}}"
+  environment: "development"
+  otlp_endpoint: "localhost:4317"
+  otlp_insecure: true
+  sampling_rate: 1.0
