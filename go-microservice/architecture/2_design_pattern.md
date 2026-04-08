@@ -1,7 +1,119 @@
 # bTaskee Micro-Agents — Go Service Layout Template
 
-> Skeleton layout ap dung cho tat ca project Go-based trong bTaskee micro-agents.
-> Chi tiet pattern & best practices xem them `3_coding_convention.md`.
+> Skeleton layout áp dụng cho tất cả project Go-based trong bTaskee micro-agents.
+> Chi tiết pattern & best practices xem thêm `3_coding_convention.md`.
+
+---
+
+## 0. Shared Contract Layer — `go-services-model-v2` (BẮT BUỘC)
+
+> **Mọi service PHẢI depend vào `gitlab.com/btaskee/go-services-model-v2`.**
+> Đây là single source of truth cho mọi giao tiếp giữa các microservice.
+> **KHÔNG ĐƯỢC** tự định nghĩa lại những gì đã có trong `go-services-model-v2`.
+> **KHÔNG ĐƯỢC** import internal package của service khác — chỉ giao tiếp qua Kafka event hoặc gRPC với shared model.
+
+### 0.1 go-services-model-v2 cung cấp gì
+
+| Package | Chức năng | Ví dụ |
+|---------|-----------|-------|
+| `globalModel/events` | Event envelope struct, event type constants, event version, event status | `events.Event`, `events.EventVersionV1`, `events.StatusSuccess` |
+| `globalModel/errkit` | Tạo error chuẩn với HTTP status, error code, i18n message | `errkit.New(http.StatusBadRequest, "GM001", "msg", serviceText, false)` |
+| `globalConstant/topics` | Kafka topic name constants (tập trung) | `topics.TopicTaskCommand`, `topics.TopicCommunityPostEvent` |
+| `grpcmodel/*` | 150+ protobuf message types cho mọi domain entity | `grpcmodel/task`, `grpcmodel/communityUser`, `grpcmodel/kafkaEvent` |
+| `grpcmodel/service` | ServiceText struct cho đa ngôn ngữ (Vi/En/Th/...) | `&service.ServiceText{Vi: "...", En: "..."}` |
+| `globalLib/kafka` | Kafka Publisher/Consumer abstraction | `kafka.NewKafkaConsumer(config, logger)` |
+| `globalLib/redisCache` | Redis caching utilities | `redisCache.NewRedisCache(configMap)` |
+| `globalLib/common` | Shared utility functions | `common.FindStringInSlice()` |
+| `database` | MongoDB client factory + abstraction | `database.NewMongoDBClient(&cfg, logger)` |
+| `bTracing` | OpenTelemetry context propagation, event context chain | `bTracing.GetEventContext(ctx)`, `eventContext.Next()` |
+| `tracing` | Tracing initialization, span helpers | `tracing.StartSpan(ctx, name)`, `tracing.RecordError(ctx, err)` |
+| `globalMiddleware` | Shared HTTP middleware (JWT, v.v.) | `globalMiddleware.HTTPJWTMiddleware` |
+| `globalResponse` | Standard HTTP response formatting | `globalResponse.RespondSuccess(w, data)` |
+| `connectGRPC/grpc*` | Pre-configured gRPC client connectors | `grpcWalletConnect.ConnectGRPCWalletVN(endpoint)` |
+| `grpcServer/grpc*` | Pre-configured gRPC server stubs | gRPC server registration |
+| `globalDataAccess/{vn,th,indo}` | Region-specific database access | Hỗ trợ multi-region |
+| `globalLib/payment/{vn,my,th,indo}` | Xử lý thanh toán theo từng quốc gia | Region-specific payment |
+
+### 0.2 Quy định bắt buộc
+
+**1. Giao tiếp giữa các service CHỈ qua 2 kênh:**
+
+```text
+Service A  ──Kafka Event──>  Service B     (async, event-driven)
+Service A  ──gRPC Call────>  Service B     (sync, request-response)
+```
+
+- Kafka event PHẢI dùng `events.Event` envelope từ `globalModel/events`
+- gRPC call PHẢI dùng protobuf message từ `grpcmodel/*`
+- Topic name PHẢI dùng constant từ `globalConstant/topics` — KHÔNG hardcode string
+
+**2. KHÔNG được làm:**
+
+- KHÔNG import `internal/` package của service khác
+- KHÔNG tự định nghĩa event type, topic name — phải dùng từ `go-services-model-v2`
+- KHÔNG tự tạo error code format — phải dùng `errkit.New()` từ `globalModel/errkit`
+- KHÔNG tự viết Kafka producer/consumer từ đầu — phải dùng `globalLib/kafka`
+- KHÔNG tự viết MongoDB client — phải dùng `database.NewMongoDBClient()`
+- KHÔNG tự viết tracing — phải dùng `bTracing` và `tracing` package
+- KHÔNG t��� handle logic của service khác — mỗi service chỉ làm đúng nhiệm vụ của mình
+
+**3. Khi cần giao tiếp với service khác:**
+
+```text
+Cần data từ service khác?
+├── Realtime (sync) → Tạo gRPC client trong adapters/outbound/grpc/
+│                      Dùng protobuf message từ grpcmodel/*
+│                      Dùng connector từ connectGRPC/*
+│
+└── Async (event) → Subscribe topic từ globalConstant/topics
+                     Parse event dùng globalModel/events
+                     Route event type → handler → usecase
+```
+
+**4. Khi cần publish event cho service khác:**
+
+```text
+Publish event ra ngoài?
+├── Dùng topic name từ globalConstant/topics
+├── Wrap payload trong events.Event envelope
+├── Build event context từ bTracing (đảm bảo trace chain)
+└── Publish qua globalLib/kafka Publisher
+```
+
+### 0.3 Cấu trúc dependency
+
+```text
+┌─────────────────────────────────────────────────────┐
+│              go-services-model-v2                     │
+│  (shared contract — SINGLE SOURCE OF TRUTH)          │
+│                                                       │
+│  globalModel/   globalConstant/   grpcmodel/          │
+│  globalLib/     bTracing/         database/            │
+│  connectGRPC/   grpcServer/       globalMiddleware/    │
+└──────────────────────┬────────────────────────────────┘
+                       │ depend
+       ┌───────────────┼───────────────┐
+       │               │               │
+  go-booking-    go-gamification-  go-community-*
+  service        service          services
+       │               │               │
+       └───────────────┼───────────────┘
+                       │
+              KHÔNG import lẫn nhau
+         Chỉ giao tiếp qua Kafka / gRPC
+```
+
+### 0.4 Checklist khi tạo service mới
+
+- [ ] `go.mod` phải có `require gitlab.com/btaskee/go-services-model-v2`
+- [ ] Error codes định nghĩa bằng `errkit.New()` với ServiceText i18n
+- [ ] Kafka publisher dùng `events.Event` envelope + `bTracing` event context
+- [ ] Kafka consumer subscribe bằng topic constant từ `globalConstant/topics`
+- [ ] MongoDB client dùng `database.NewMongoDBClient()`
+- [ ] Tracing dùng `bTracing.GetEventContext()` + `tracing.StartSpan()`
+- [ ] gRPC client dùng connector từ `connectGRPC/*` + message từ `grpcmodel/*`
+- [ ] HTTP middleware chain dùng `globalMiddleware.HTTPJWTMiddleware`
+- [ ] KHÔNG import internal package của bất kỳ service nào khác
 
 ---
 
@@ -24,31 +136,31 @@ go-{service-name}/
 │   ├── config/
 │   │   └── config.go               # Load & validate config (viper, env)
 │   │
-│   ├── domain/                     # Pure business logic, NO framework imports
-│   │   ├── entities/               # Domain models (structs with json/bson tags)
-│   │   ├── errors/                 # Error codes + service text (i18n if needed)
+│   ├── domain/                     # Pure business logic, KHÔNG import framework
+│   │   ├── entities/               # Domain models (structs với json/bson tags)
+│   │   ├── errors/                 # Error codes + service text (i18n nếu cần)
 │   │   ├── constant/               # Business constants, limits, enums
 │   │   ├── services/               # Domain services (validation, calculation)
-│   │   ├── strategy/               # Strategy pattern (optional)
-│   │   └── builder/                # Builder pattern (optional)
+│   │   ├── strategy/               # Strategy pattern (tuỳ chọn)
+│   │   └── builder/                # Builder pattern (tuỳ chọn)
 │   │
 │   ├── application/
 │   │   └── usecases/
-│   │       ├── dto/                # Shared DTOs (optional)
+│   │       ├── dto/                # Shared DTOs (tuỳ chọn)
 │   │       ├── {TaskName}Usecase/  # 1 folder / 1 business task
 │   │       │   ├── base.go         # Interface + struct + constructor + orchestrator
-│   │       │   ├── dto.go          # Request/Response types for this usecase
-│   │       │   ├── 1_validate.go   # Step 1: validate input
-│   │       │   ├── 2_execute.go    # Step 2: main logic
-│   │       │   └── N_xxx.go        # Step N: extra steps, 1 file/step
-│   │       └── {Facade}Usecase/    # Optional facade for grouped tasks
+│   │       │   ├── dto.go          # Request/Response types cho usecase này
+│   │       │   ├── 1_validate.go   # Bước 1: validate input
+│   │       │   ├── 2_execute.go    # Bước 2: logic chính
+│   │       │   └── N_xxx.go        # Bước N: các bước bổ sung, 1 file/bước
+│   │       └── {Facade}Usecase/    # Facade tuỳ chọn cho nhóm tasks
 │   │           └── base.go
 │   │
 │   ├── ports/                      # Hexagonal ports (interfaces)
 │   │   ├── inbound/
 │   │   │   ├── http/               # HTTP handler interfaces
 │   │   │   │   └── {name}.go       # 1 file / 1 domain (vd: coin.go, mission.go)
-│   │   │   ├── grpc/               # gRPC server interfaces (optional)
+│   │   │   ├── grpc/               # gRPC server interfaces (tuỳ chọn)
 │   │   │   │   └── {name}.go       # 1 file / 1 gRPC service
 │   │   │   └── consumer/           # Kafka consumer handler interfaces
 │   │   │       ├── base.go         # TaskConsumer interface + TaskCommandHandlers struct
@@ -60,11 +172,11 @@ go-{service-name}/
 │   │       │   └── {domain}.go     # 1 file / 1 domain (vd: booking.go, gamification.go)
 │   │       ├── services/           # External service interfaces (HTTP/gRPC)
 │   │       │   └── {service}.go    # 1 file / 1 external service (vd: financial.go, user.go)
-│   │       ├── cache/              # Cache interfaces (optional)
+│   │       ├── cache/              # Cache interfaces (tuỳ chọn)
 │   │       │   └── base.go         # ICacheService interface
-│   │       └── lock/               # Distributed lock interfaces (optional)
+│   │       └── lock/               # Distributed lock interfaces (tuỳ chọn)
 │   │
-│   ├── adapters/                   # Implementations of ports
+│   ├── adapters/                   # Implementations của ports
 │   │   ├── inbound/
 │   │   │   ├── http/
 │   │   │   │   ├── router.go       # Router + route groups + middleware chain
@@ -72,8 +184,8 @@ go-{service-name}/
 │   │   │   │   ├── request.go      # Parse/validate helpers
 │   │   │   │   ├── response.go     # respondSuccess, respondError, writeAppError
 │   │   │   │   └── {name}_handler.go  # 1 file / 1 domain (vd: coin_handler.go)
-│   │   │   ├── grpc/               # gRPC server implementation (optional)
-│   │   │   │   └── {name}_server.go   # 1 file / 1 gRPC service (vd: booking_svc_server.go)
+│   │   │   ├── grpc/               # gRPC server implementation (tuỳ chọn)
+│   │   │   │   └���─ {name}_server.go   # 1 file / 1 gRPC service (vd: booking_svc_server.go)
 │   │   │   └── kafka/              # Kafka consumers
 │   │   │       │   # --- Style 1: CQRS Command (booking-service) ---
 │   │   │       ├── base.go         # KafkaConsumer struct, Subscribe{Topic}() methods
@@ -89,29 +201,29 @@ go-{service-name}/
 │   │       │   └── {entity}.go     # 1 file / 1 entity (vd: user_coin.go, mission.go)
 │   │       ├── kafka/              # Kafka publishers
 │   │       │   └── {domain}_publisher.go  # 1 file / 1 domain (vd: booking_publisher.go)
-│   │       ├── grpc/               # gRPC clients (optional)
+│   │       ├── grpc/               # gRPC clients (tuỳ chọn)
 │   │       │   └── {service}_client.go    # 1 file / 1 external service (vd: financial_service.go)
-│   │       ├── httpclient/         # HTTP client wrappers (optional)
-│   │       ├── cache/              # Redis client implementation (optional)
+│   │       ├── httpclient/         # HTTP client wrappers (tuỳ chọn)
+│   │       ├── cache/              # Redis client implementation (tuỳ chọn)
 │   │       │   └── cache.go        # RedisCacheAdapter — prefix-based namespacing
-│   │       └── firebase/           # Firebase, FCM, etc. (optional)
+│   │       └── firebase/           # Firebase, FCM, v.v. (tuỳ chọn)
 │   │           └── client.go       # firebaseClient struct
 │   │
-│   └── bootstrap/                  # Wiring helpers (optional)
+│   └── bootstrap/                  # Wiring helpers (tuỳ chọn)
 │       └── event/
-│           └── handler.go          # Register Kafka handlers, etc.
+│           └── handler.go          # Đăng ký Kafka handlers, v.v.
 │
 ├── docs/
-│   ├── README.md                   # Service overview, APIs, events, local run
+│   ├── README.md                   # Tổng quan service, APIs, events, local run
 │   ├── EVENTS.md                   # Event schemas & flows
-│   ├── RUNBOOK.md                  # Operations guide
-│   └── DESIGN.md                   # Service-specific design notes (optional)
+│   ├── RUNBOOK.md                  # Hướng dẫn vận hành
+│   └── DESIGN.md                   # Ghi chú thiết kế riêng service (tuỳ chọn)
 │
 └── testing/
-    ├── mocks/                      # Mock implementations for ports
-    ├── usecases/                   # Unit tests for usecases
+    ├── mocks/                      # Mock implementations cho ports
+    ├── usecases/                   # Unit tests cho usecases
     ├── handlers/                   # HTTP/Kafka handler tests
-    ├── kafka/                      # Integration-style tests around Kafka (optional)
+    ├── kafka/                      # Integration-style tests quanh Kafka (tuỳ chọn)
     └── integration/                # Integration tests (Mongo, Redis, ...)
 ```
 
@@ -119,38 +231,38 @@ go-{service-name}/
 
 ## 2. Naming Rules (Layout-level)
 
-- **Service folder**: `go-{service-name}` (vi du: `go-community-user-service`).
-- **Usecase folder**: `{Verb}{Noun}Usecase` (vi du: `CreatePostUsecase`, `ManageUserUsecase`).
-- **Usecase step files**: `<stepNumber>_camelCase.go` (vi du `1_validate.go`, `2_execute.go`).
+- **Service folder**: `go-{service-name}` (ví dụ: `go-community-user-service`).
+- **Usecase folder**: `{Verb}{Noun}Usecase` (ví dụ: `CreatePostUsecase`, `ManageUserUsecase`).
+- **Usecase step files**: `<stepNumber>_camelCase.go` (ví dụ `1_validate.go`, `2_execute.go`).
 - **Ports package**:
-  - `ports/inbound/http`, `ports/outbound/repository`, ...
+  - `ports/inbound/http`, `ports/outbound/repository`, …
 - **Adapters package**:
-  - `adapters/inbound/http`, `adapters/outbound/mongodb`, ...
+  - `adapters/inbound/http`, `adapters/outbound/mongodb`, …
 
-Chi tiet chuan naming cho variable/struct/interface/event/usecase xem them `3_coding_convention.md`.
+Chi tiết chuẩn naming cho variable/struct/interface/event/usecase xem thêm `3_coding_convention.md`.
 
 ---
 
-## 3. Adapters Chi Tiet
+## 3. Adapters Chi Tiết
 
-> Adapters la lop **chuyen doi giua the gioi ben ngoai va logic nghiep vu ben trong**.
-> Moi adapter implement dung 1 port interface tuong ung, dam bao loose coupling.
+> Adapters là lớp **chuyển đổi giữa thế giới bên ngoài và logic nghiệp vụ bên trong**.
+> Mỗi adapter implement đúng 1 port interface tương ứng, đảm bảo loose coupling.
 
-### 3.1 Inbound Adapters — Nhan traffic vao
+### 3.1 Inbound Adapters — Nhận traffic vào
 
 #### 3.1.1 HTTP Handler (`adapters/inbound/http/`)
 
-**Nhiem vu**: Nhan HTTP request, parse input, goi usecase, tra response chuan.
+**Nhiệm vụ**: Nhận HTTP request, parse input, gọi usecase, trả response chuẩn.
 
-**Cau truc file**:
+**Cấu trúc file**:
 
-| File | Chuc nang |
+| File | Chức năng |
 |------|-----------|
-| `router.go` | Setup Gorilla Mux, group routes, gan middleware chain |
+| `router.go` | Setup Gorilla Mux, group routes, gán middleware chain |
 | `middleware.go` | JWT, error handling, correlation ID, trace ID, logging |
 | `request.go` | ParseJSON, ParseQuery, ParsePathParam helpers |
 | `response.go` | respondSuccess, respondError, writeAppError |
-| `{name}_handler.go` | Handler struct + methods cho tung domain |
+| `{name}_handler.go` | Handler struct + methods cho từng domain |
 
 **Pattern**:
 
@@ -162,14 +274,14 @@ type coinHandler struct {
     logger           *zap.Logger
 }
 
-// Compile-time check: dam bao implement dung port interface
+// Compile-time check: đảm bảo implement đúng port interface
 var _ portHttp.ICoinHandler = (*coinHandler)(nil)
 
 func NewCoinHandler(earnUC, spendUC, logger) *coinHandler {
     return &coinHandler{earnCoinUsecase: earnUC, spendCoinUsecase: spendUC, logger: logger}
 }
 
-// Handler method: parse -> usecase -> respond
+// Handler method: parse → usecase → respond
 func (h *coinHandler) ProcessEvent(w http.ResponseWriter, r *http.Request) {
     var req earnCoinUsecase.ProcessEventRequest
     if err := ParseJSON(r, &req); err != nil {
@@ -186,7 +298,7 @@ func (h *coinHandler) ProcessEvent(w http.ResponseWriter, r *http.Request) {
 }
 ```
 
-**Router setup**: Middleware chain theo thu tu: JWT -> ErrorHandling -> Correlation -> Trace -> Logging
+**Router setup**: Middleware chain theo thứ tự: JWT → ErrorHandling → Correlation → Trace → Logging
 
 ```go
 r := mux.NewRouter()
@@ -200,15 +312,15 @@ r.Use(LoggingMiddleware(logger))
 api := r.PathPrefix("/api/v3/gamification-vn").Subrouter()
 api.HandleFunc("/process-event", coinHandler.ProcessEvent).Methods("POST")
 
-// Internal admin routes (bao ve bang X-Internal-API-Key)
+// Internal admin routes (bảo vệ bằng X-Internal-API-Key)
 admin := r.PathPrefix("/internal/v1/gamification").Subrouter()
 admin.Use(InternalAPIKeyMiddleware(internalAPIKey))
 
-// Health checks (khong can auth)
+// Health checks (không cần auth)
 r.HandleFunc("/health", handler).Methods("GET")
 ```
 
-**Response chuan**:
+**Response chuẩn**:
 
 ```go
 // Success
@@ -217,7 +329,7 @@ type successResponse struct {
     Data    interface{} `json:"data"`
 }
 
-// Error — dung AppErr tu errkit, map sang HTTP status
+// Error — dùng AppErr từ errkit, map sang HTTP status
 type errorResponse struct {
     Success bool   `json:"success"`
     Code    string `json:"code"`
@@ -229,7 +341,7 @@ type errorResponse struct {
 
 #### 3.1.2 gRPC Server (`adapters/inbound/grpc/`)
 
-**Nhiem vu**: Expose service data cho cac service khac goi qua gRPC (inter-service communication).
+**Nhiệm vụ**: Expose service data cho các service khác gọi qua gRPC (inter-service communication).
 
 **Pattern**:
 
@@ -241,12 +353,12 @@ type BookingSvcGRPCServer struct {
 
 var _ grpcPort.IBookingSvcGRPCServer = (*BookingSvcGRPCServer)(nil)
 
-// Register vao gRPC server
+// Đăng ký vào gRPC server
 func (s *BookingSvcGRPCServer) RegisterWithServer(srv *grpc.Server) {
     pb.RegisterBookingSvcServer(srv, s)
 }
 
-// RPC method: validate -> usecase -> response (co full tracing)
+// RPC method: validate → usecase → response (có full tracing)
 func (s *BookingSvcGRPCServer) GetTaskForPricing(ctx context.Context, req *grpcBookingSvc.GetTaskForPricingRequest) (*grpcBookingSvc.GetTaskForPricingResponse, error) {
     ctx, span := tracing.StartSpan(ctx, "grpc.booking_svc.get_task_for_pricing")
     defer span.End()
@@ -278,23 +390,23 @@ func (s *BookingSvcGRPCServer) GetTaskForPricing(ctx context.Context, req *grpcB
 }
 ```
 
-**Quy tac**:
-- Moi RPC method phai co OpenTelemetry span
-- Error mapping: `AppErr.ToGrpcError()` chuyen business error sang gRPC status code
-- Validate input truoc khi goi usecase
+**Quy tắc**:
+- Mỗi RPC method phải có OpenTelemetry span
+- Error mapping: `AppErr.ToGrpcError()` chuyển business error sang gRPC status code
+- Validate input trước khi gọi usecase
 
 ---
 
 #### 3.1.3 Kafka Consumer (`adapters/inbound/kafka/`)
 
-**Nhiem vu**: Lang nghe event tu Kafka, parse message, route toi handler tuong ung, delegate cho usecase.
+**Nhiệm vụ**: Lắng nghe event từ Kafka, parse message, route tới handler tương ứng, delegate cho usecase.
 
-**Cau truc file**:
+**Cấu trúc file**:
 
-| File | Chuc nang |
+| File | Chức năng |
 |------|-----------|
 | `consumer.go` | Consumer struct, subscribe topics, route by event type |
-| `{domain}_consumer.go` | Event handler cu the cho tung domain |
+| `{domain}_consumer.go` | Event handler cụ thể cho từng domain |
 
 **Pattern — Multi-Topic Router**:
 
@@ -312,7 +424,7 @@ type GamificationConsumer struct {
     logger  *zap.Logger
 }
 
-// Moi topic chay trong goroutine rieng
+// Mỗi topic chạy trong goroutine riêng
 func (c *GamificationConsumer) StartAll(ctx context.Context) {
     topics := []struct {
         topic        string
@@ -333,13 +445,13 @@ func (c *GamificationConsumer) routeTaskEvent(ctx context.Context, raw []byte, e
     case EventTypeTaskDone:
         return c.handler.HandleTaskDone(ctx, raw)
     default:
-        c.logger.Debug("Ignoring unhandled event type", zap.String("eventType", eventType))
+        c.logger.Debug("Bỏ qua event type chưa xử lý", zap.String("eventType", eventType))
         return nil
     }
 }
 ```
 
-**Pattern — Event Handler (parse -> validate -> build DTO -> usecase)**:
+**Pattern — Event Handler (parse → validate → build DTO → usecase)**:
 
 ```go
 type GamificationEventHandler struct {
@@ -347,7 +459,7 @@ type GamificationEventHandler struct {
     logger *zap.Logger
 }
 
-// Parse payload tu event envelope
+// Parse payload từ event envelope
 func (h *GamificationEventHandler) parsePayloadFromRaw(raw []byte, target interface{}) error {
     var envelope eventEnvelope
     if err := json.Unmarshal(raw, &envelope); err != nil {
@@ -357,14 +469,14 @@ func (h *GamificationEventHandler) parsePayloadFromRaw(raw []byte, target interf
     return json.Unmarshal(payloadBytes, target)
 }
 
-// Handler cu the: parse -> validate -> map sang usecase DTO -> goi usecase
+// Handler cụ thể: parse → validate → map sang usecase DTO → gọi usecase
 func (h *GamificationEventHandler) HandleTaskDone(ctx context.Context, raw []byte) error {
     var event TaskDoneEvent
     if err := h.parsePayloadFromRaw(raw, &event); err != nil {
         return err
     }
     if event.UserId == "" {
-        return fmt.Errorf("task.done event missing userId")
+        return fmt.Errorf("task.done event thiếu userId")
     }
 
     return h.handleGenericEvent(ctx, raw, earnCoinUsecase.ProcessEventRequest{
@@ -387,7 +499,7 @@ func (h *bookingCommandHandler) HandleTaskBookingValidateCommand(ctx context.Con
         return h.publisher.PublishTaskBookingValidateFailedEvent(ctx, kafkaEvent.Key, err)
     }
 
-    // Goi usecase
+    // Gọi usecase
     task, err := h.uc.HandleTaskBookingValidateCommand(ctx, eventPayload)
     if err != nil {
         return h.publisher.PublishTaskBookingValidateFailedEvent(ctx, kafkaEvent.Key, err)
@@ -403,7 +515,7 @@ func (h *bookingCommandHandler) HandleTaskBookingValidateCommand(ctx context.Con
 ```go
 func SetupEventHandlers(coinUC earnCoinUsecase.IEarnCoinUsecase, brokers []string, consumerGroup string, logger *zap.Logger) {
     if len(brokers) == 0 || brokers[0] == "infrastructure-address:9092" {
-        logger.Info("Kafka consumer skipped (no real broker configured)")
+        logger.Info("Kafka consumer bỏ qua (chưa cấu hình broker thật)")
         return
     }
 
@@ -415,23 +527,23 @@ func SetupEventHandlers(coinUC earnCoinUsecase.IEarnCoinUsecase, brokers []strin
 
 ---
 
-### 3.2 Outbound Adapters — Goi ra ben ngoai
+### 3.2 Outbound Adapters — Gọi ra bên ngoài
 
 #### 3.2.1 MongoDB Repository (`adapters/outbound/mongodb/`)
 
-**Nhiem vu**: Implement repository port interface, truy van MongoDB.
+**Nhiệm vụ**: Implement repository port interface, truy vấn MongoDB.
 
-**Cau truc file**:
+**Cấu trúc file**:
 
-| File | Chuc nang |
+| File | Chức năng |
 |------|-----------|
 | `collections.go` | Function-based collection naming theo ISO code (multi-tenant) |
-| `{entity}.go` | Repository struct + CRUD methods cho tung entity |
+| `{entity}.go` | Repository struct + CRUD methods cho từng entity |
 
 **Pattern — Collection naming (multi-tenant)**:
 
 ```go
-// collections.go — ten collection theo ISO code
+// collections.go — tên collection theo ISO code
 func collectionCampaign(isoCode string) string   { return strings.ToLower(isoCode) + "_gamification_campaign" }
 func collectionUserCoin(isoCode string) string    { return strings.ToLower(isoCode) + "_gamification_user_coin" }
 func collectionTransaction(isoCode string) string { return strings.ToLower(isoCode) + "_gamification_transaction" }
@@ -446,7 +558,7 @@ type MongoDBUserCoinRepository struct {
     logger  *zap.Logger
 }
 
-// Factory function tra ve interface (dependency injection)
+// Factory function trả về interface (dependency injection)
 func NewMongoDBUserCoinRepository(client *database.MongoDBClient, isoCode string, logger *zap.Logger) repositoryPort.IUserCoinRepository {
     return &MongoDBUserCoinRepository{client: client, isoCode: isoCode, logger: logger}
 }
@@ -455,11 +567,11 @@ func (r *MongoDBUserCoinRepository) getCollectionName() string {
     return collectionUserCoin(r.isoCode)
 }
 
-// CRUD operations — wrap error bang domainErrors
+// CRUD operations — wrap error bằng domainErrors
 func (r *MongoDBUserCoinRepository) Create(ctx context.Context, userCoin *entities.UserCoin) error {
     err := r.client.InsertOne(r.getCollectionName(), userCoin)
     if err != nil {
-        r.logger.Error("Failed to create user coin", zap.Error(err))
+        r.logger.Error("Không thể tạo user coin", zap.Error(err))
         return domainErrors.ErrInternalServer.WithError(err)
     }
     return nil
@@ -490,16 +602,16 @@ func (r *MongoDBUserCoinRepository) GetLeaderboard(ctx context.Context, campaign
 }
 ```
 
-**Quy tac**:
-- Factory function luon tra ve **interface type**, khong tra ve concrete struct
-- Error luon wrap bang `domainErrors.ErrXxx.WithError(err)` — khong return raw error
-- Collection name lay tu function, khong hardcode
+**Quy tắc**:
+- Factory function luôn trả về **interface type**, không trả về concrete struct
+- Error luôn wrap bằng `domainErrors.ErrXxx.WithError(err)` — không return raw error
+- Collection name lấy từ function, không hardcode
 
 ---
 
 #### 3.2.2 Kafka Publisher (`adapters/outbound/kafka/`)
 
-**Nhiem vu**: Publish event ra Kafka voi event context va tracing.
+**Nhiệm vụ**: Publish event ra Kafka với event context và tracing.
 
 **Pattern**:
 
@@ -514,10 +626,10 @@ func NewKafkaGamificationPublisher(publisher *kafkaLib.Publisher, topic string, 
     return &KafkaGamificationPublisher{publisher: publisher, topic: topic, logger: logger}
 }
 
-// Generic publish: build event context (tracing) -> wrap payload -> publish
+// Generic publish: build event context (tracing) → wrap payload → publish
 func (p *KafkaGamificationPublisher) publishEvent(ctx context.Context, eventType events.EventType, key string, payload interface{}) error {
     if p.publisher == nil {
-        p.logger.Warn("Kafka publisher not initialized, skipping publish")
+        p.logger.Warn("Kafka publisher chưa khởi tạo, bỏ qua publish")
         return nil  // Graceful degradation
     }
 
@@ -548,18 +660,18 @@ func (p *KafkaGamificationPublisher) PublishCoinEarned(ctx context.Context, user
 }
 ```
 
-**Quy tac**:
-- Nil-safe: neu publisher chua init thi skip, khong panic
-- Event luon co tracing context (event context chain)
-- Key = userId hoac entity ID de dam bao partition ordering
+**Quy tắc**:
+- Nil-safe: nếu publisher chưa init thì skip, không panic
+- Event luôn có tracing context (event context chain)
+- Key = userId hoặc entity ID để đảm bảo partition ordering
 
 ---
 
 #### 3.2.3 gRPC Client (`adapters/outbound/grpc/`)
 
-**Nhiem vu**: Goi service khac qua gRPC (inter-service communication phia outbound).
+**Nhiệm vụ**: Gọi service khác qua gRPC (inter-service communication phía outbound).
 
-**Pattern — Simple client (stub, chua co proto)**:
+**Pattern — Simple client (stub, chưa có proto)**:
 
 ```go
 type UserServiceClient struct {
@@ -571,7 +683,7 @@ type UserServiceClient struct {
 func NewUserServiceClient(address string, logger *zap.Logger) services.IUserServiceClient {
     conn, err := grpc.Dial(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
     if err != nil {
-        logger.Warn("Failed to connect to UserService gRPC", zap.String("address", address))
+        logger.Warn("Không thể kết nối UserService gRPC", zap.String("address", address))
     }
     return &UserServiceClient{address: address, conn: conn, logger: logger}
 }
@@ -585,7 +697,7 @@ func (c *UserServiceClient) GetUserInfo(ctx context.Context, userId string) (*se
 }
 ```
 
-**Pattern — Full client (co proto + tracing)**:
+**Pattern — Full client (có proto + tracing)**:
 
 ```go
 var _ services.FinancialService = (*GRPCFinancialService)(nil)
@@ -599,7 +711,7 @@ type GRPCFinancialService struct {
 func NewGRPCFinancialService(endpoint string, logger *zap.Logger) (services.FinancialService, error) {
     client, conn, err := grpcWalletConnect.ConnectGRPCWalletVN(endpoint)
     if err != nil {
-        return nil, fmt.Errorf("failed to connect to wallet service: %w", err)
+        return nil, fmt.Errorf("không thể kết nối wallet service: %w", err)
     }
     return &GRPCFinancialService{client: client, conn: conn, logger: logger}, nil
 }
@@ -636,17 +748,17 @@ func (s *GRPCFinancialService) Close() error {
 }
 ```
 
-**Quy tac**:
-- Luon co OpenTelemetry span cho external call
-- Error mapping: `errkit.NewFromGrpcError(err)` chuyen gRPC error ve AppErr
-- Graceful degradation khi connection chua san sang
-- Phai co `Close()` method de clean up connection
+**Quy tắc**:
+- Luôn có OpenTelemetry span cho external call
+- Error mapping: `errkit.NewFromGrpcError(err)` chuyển gRPC error về AppErr
+- Graceful degradation khi connection chưa sẵn sàng
+- Phải có `Close()` method để clean up connection
 
 ---
 
 #### 3.2.4 Redis Cache (`adapters/outbound/cache/`)
 
-**Nhiem vu**: Implement cache port interface, su dung Redis voi prefix-based namespacing.
+**Nhiệm vụ**: Implement cache port interface, sử dụng Redis với prefix-based namespacing.
 
 **Pattern**:
 
@@ -668,7 +780,7 @@ func (r *RedisCacheAdapter) buildKey(key string) string {
 
 func (r *RedisCacheAdapter) Get(ctx context.Context, key string) (string, error) {
     if r.client == nil {
-        return "", domainErrors.ErrInternalServer.WithError(fmt.Errorf("redis not connected"))
+        return "", domainErrors.ErrInternalServer.WithError(fmt.Errorf("redis chưa kết nối"))
     }
     return r.client.GetValueByKey(ctx, r.buildKey(key)).Result()
 }
@@ -692,17 +804,17 @@ func (r *RedisCacheAdapter) Exists(ctx context.Context, key string) (bool, error
 }
 ```
 
-**Quy tac**:
-- Prefix namespacing: moi service co prefix rieng (vd `"gamification"`, `"community-post"`)
-- Nil-safe: Set/Delete tra nil khi client chua init (khong fail)
-- Get tra error khi client nil (caller can biet cache miss vs cache unavailable)
-- Value luon marshal sang JSON string truoc khi luu
+**Quy tắc**:
+- Prefix namespacing: mỗi service có prefix riêng (vd `"gamification"`, `"community-post"`)
+- Nil-safe: Set/Delete trả nil khi client chưa init (không fail)
+- Get trả error khi client nil (caller cần biết cache miss vs cache unavailable)
+- Value luôn marshal sang JSON string trước khi lưu
 
 ---
 
 #### 3.2.5 Firebase Client (`adapters/outbound/firebase/`)
 
-**Nhiem vu**: Tuong tac voi Firebase (Firestore, FCM push notification).
+**Nhiệm vụ**: Tương tác với Firebase (Firestore, FCM push notification).
 
 **Pattern**:
 
@@ -718,7 +830,7 @@ func NewFirebaseClient(projectID string, logger *zap.Logger) services.IFirebaseS
 
 func (c *firebaseClient) GetSensitiveKeywords(ctx context.Context) ([]string, error) {
     if c.projectID == "" {
-        c.logger.Warn("Firebase project ID not configured, returning empty keywords")
+        c.logger.Warn("Firebase project ID chưa cấu hình, trả về danh sách rỗng")
         return []string{}, nil
     }
     // client, _ := firestore.NewClient(ctx, c.projectID)
@@ -729,10 +841,10 @@ func (c *firebaseClient) GetSensitiveKeywords(ctx context.Context) ([]string, er
 
 ---
 
-## 4. Port Interfaces Chi Tiet
+## 4. Port Interfaces Chi Tiết
 
-> Ports la **interface contracts** — dinh nghia adapter can implement cai gi.
-> Nam trong `internal/ports/inbound/` va `internal/ports/outbound/`.
+> Ports là **interface contracts** — định nghĩa adapter cần implement cái gì.
+> Nằm trong `internal/ports/inbound/` và `internal/ports/outbound/`.
 
 ### 4.1 Inbound Ports
 
@@ -790,7 +902,7 @@ type FinancialService interface {
 
 ## 5. Dependency Injection & Wiring (`cmd/server/main.go`)
 
-Tat ca adapter duoc wire trong `main.go` theo thu tu:
+Tất cả adapter được wire trong `main.go` theo thứ tự:
 
 ```text
 1. Infrastructure (MongoDB, Redis, Kafka clients)
@@ -806,7 +918,7 @@ Tat ca adapter duoc wire trong `main.go` theo thu tu:
 6. Kafka Consumers (bootstrap/event setup, inject usecases)
 ```
 
-**Vi du rut gon**:
+**Ví dụ rút gọn**:
 
 ```go
 func main() {
@@ -819,7 +931,7 @@ func main() {
     defer dbClient.Disconnect(ctx)
     redisClient := redisCache.NewRedisCache(redisConfigMap)
 
-    // 2. Outbound adapters (tra ve interface type)
+    // 2. Outbound adapters (trả về interface type)
     isoCode := local.GetISOCode()
     var campaignRepo repository.ICampaignRepository = mongodb.NewMongoDBCampaignRepository(dbClient, isoCode, logger)
     var userCoinRepo repository.IUserCoinRepository = mongodb.NewMongoDBUserCoinRepository(dbClient, isoCode, logger)
@@ -832,7 +944,7 @@ func main() {
     coinHTTPHandler := httpAdapter.NewCoinHandler(earnCoinUC, spendCoinUC, logger)
     router := httpAdapter.SetupRouter(coinHTTPHandler, missionHTTPHandler, ..., logger, cfg.Server.InternalAPIKey)
 
-    // 5. Start servers
+    // 5. Khởi động servers
     httpServer := &http.Server{Addr: ":" + cfg.Server.Port, Handler: router}
     go httpServer.ListenAndServe()
 
@@ -853,7 +965,7 @@ func main() {
 
 ---
 
-## 6. Luong Data Tong Quat
+## 6. Luồng Data Tổng Quát
 
 ```text
                      +-----------+
@@ -863,14 +975,14 @@ func main() {
               HTTP / gRPC / Kafka Event
                            |
                  +---------v----------+
-                 | Inbound Adapter    |  <-- parse, validate format
+                 | Inbound Adapter    |  ← parse, validate format
                  | (http/grpc/kafka)  |
                  +---------+----------+
                            |
                    Port Interface (inbound)
                            |
                  +---------v----------+
-                 | Usecase            |  <-- orchestrate business logic
+                 | Usecase            |  ← điều phối business logic
                  | (application)     |
                  +---------+----------+
                            |
@@ -886,7 +998,7 @@ func main() {
 
 ---
 
-## 7. Bang Tong Hop Adapter Theo Service
+## 7. Bảng Tổng Hợp Adapter Theo Service
 
 | Service | Inbound | Outbound |
 |---------|---------|----------|
@@ -898,31 +1010,31 @@ func main() {
 
 ---
 
-## 8. How to Use This Layout
+## 8. Hướng Dẫn Sử D���ng Layout
 
-1. **Tao service moi**
-   - Copy skeleton tu service gan nhat (vi du `go-community-user-service`).
-   - Dam bao giu dung cau truc thu muc nhu tren.
-2. **Them usecase moi**
-   - Tao folder `internal/application/usecases/{Verb}{Noun}Usecase/`.
-   - Tao `base.go`, `dto.go`, va cac file step `1_*.go`, `2_*.go`, ...
-3. **Them adapter moi**
-   - Them interface vao `ports/outbound/...`.
+1. **Tạo service mới**
+   - Copy skeleton từ service gần nhất (ví dụ `go-community-user-service`).
+   - Đảm bảo giữ đúng cấu trúc thư mục như trên.
+2. **Thêm usecase mới**
+   - Tạo folder `internal/application/usecases/{Verb}{Noun}Usecase/`.
+   - Tạo `base.go`, `dto.go`, và các file step `1_*.go`, `2_*.go`, ...
+3. **Thêm adapter mới**
+   - Thêm interface vào `ports/outbound/...`.
    - Implement trong `adapters/outbound/...`.
    - Wire trong `cmd/server/main.go`.
-4. **Them inbound endpoint moi**
-   - Them interface vao `ports/inbound/...`.
+4. **Thêm inbound endpoint mới**
+   - Thêm interface vào `ports/inbound/...`.
    - Implement handler trong `adapters/inbound/...`.
-   - Dang ky route trong `router.go` hoac `RegisterWithServer`.
-5. **Dam bao compile-time check**
-   - Moi adapter file phai co: `var _ PortInterface = (*ConcreteStruct)(nil)`
+   - Đăng ký route trong `router.go` hoặc `RegisterWithServer`.
+5. **Đảm bảo compile-time check**
+   - Mỗi adapter file phải có: `var _ PortInterface = (*ConcreteStruct)(nil)`
 
 ---
 
-## 9. References
+## 9. Tham Khảo
 
-- `1_technical_architechture.md` — Kien truc tong the he micro-agents.
-- `2_design_pattern.md` — Service design pattern & layout chi tiet (file nay).
+- `1_technical_architechture.md` — Kiến trúc tổng thể hệ micro-agents.
+- `2_design_pattern.md` — Service design pattern & layout chi tiết (file này).
 - `3_coding_convention.md` — Topic naming, event schema, coding rules.
 - `4_error_handling.md` — Error handling layout & mapping spec.
 - `5_kafka_usecase_layout.md` — Layout cho Kafka usecase (consumer + publisher).
